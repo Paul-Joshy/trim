@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# trim: cut a clip out of a YouTube/Twitch/Vimeo/X/... link or a local video,
+# without downloading the whole thing. Optionally make it louder.
+#
+#   trim START END [OUTPUT] [URL_OR_FILE] [--louder DB]
+#   trim louder FILE [DB] [OUTPUT]
+#
+#   trim 1:23 2:05                          clip from the link you last copied
+#   trim 0:10 0:40 funny.mp4 https://youtu.be/...
+#   trim 2 5 cut.mp4 talk.mov --louder 6    clip a file, 6 dB louder
+#   trim louder quiet.mp4 6                 just make a video louder
+#
+# Links go through yt-dlp, which downloads only the part you asked for.
+# Works on macOS, Linux and Android (Termux). Settings: ~/.config/trim/config
+#   TRIM_DIR=~/Videos/clips                 where clips go by default
+# and, to send every clip to an Immich album, ~/.config/trim/immich:
+#   IMMICH_URL=http://your-server:2283  IMMICH_KEY=...  IMMICH_ALBUM=<album id>
+set -euo pipefail
+
+die() { printf "trim: %s\n" "$*" >&2; exit 2; }
+usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed"; }
+
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/trim"
+# shellcheck disable=SC1091
+[[ -f "$CONF/config" ]] && . "$CONF/config"
+
+default_dir() {
+    if [[ -n "${TRIM_DIR:-}" ]]; then printf "%s" "${TRIM_DIR/#\~/$HOME}"
+    elif [[ -d "$HOME/storage/movies" ]]; then printf "%s" "$HOME/storage/movies"   # Termux
+    else printf "%s" "$HOME/Videos"; fi
+}
+
+clipboard() {
+    if command -v pbpaste >/dev/null; then pbpaste
+    elif command -v termux-clipboard-get >/dev/null; then termux-clipboard-get
+    elif command -v wl-paste >/dev/null; then wl-paste -n
+    elif command -v xclip >/dev/null; then xclip -o -selection clipboard
+    fi 2>/dev/null || true
+}
+
+unique() {   # clip.mp4 → clip-2.mp4 → clip-3.mp4 ... never overwrite
+    local out="$1" base ext n=2
+    [[ -e "$out" ]] || { printf "%s" "$out"; return; }
+    base="${out%.*}"; ext="${out##*.}"
+    while [[ -e "$base-$n.$ext" ]]; do n=$((n + 1)); done
+    printf "%s" "$base-$n.$ext"
+}
+
+check_gain() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "the gain must be a number of decibels, like 6"; }
+
+make_louder() {   # make_louder IN OUT DB: copy the video, re-encode the audio louder
+    ffmpeg -hide_banner -loglevel error -stats -n -i "$1" -map 0 -c:v copy -c:a aac -b:a 192k -af "volume=${3}dB" "$2"
+}
+
+send_to_immich() {
+    [[ -f "$CONF/immich" ]] || return 0
+    # shellcheck disable=SC1091
+    . "$CONF/immich"
+    [[ -n "${IMMICH_URL:-}" && -n "${IMMICH_KEY:-}" ]] || return 0
+    local now resp id
+    now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+    printf "Sending to Immich…\n"
+    resp=$(curl -sS --max-time 600 -H "x-api-key: $IMMICH_KEY" \
+        -F "assetData=@$1" -F "deviceAssetId=trim-$(basename "$1")-$(date +%s)" -F "deviceId=trim" \
+        -F "fileCreatedAt=$now" -F "fileModifiedAt=$now" "$IMMICH_URL/api/assets" 2>/dev/null) || resp=""
+    id=$(printf "%s" "$resp" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+    if [[ -z "$id" ]]; then printf "Couldn't reach Immich; the clip is still saved here.\n"; return 0; fi
+    if [[ -n "${IMMICH_ALBUM:-}" ]]; then
+        curl -sS --max-time 30 -o /dev/null -X PUT -H "x-api-key: $IMMICH_KEY" -H "Content-Type: application/json" \
+            -d "{\"ids\":[\"$id\"]}" "$IMMICH_URL/api/albums/$IMMICH_ALBUM/assets" || true
+    fi
+    printf "In Immich.\n"
+}
+
+[[ "${1:-}" =~ ^(-h|--help|help)$ ]] && usage 0
+
+# trim louder FILE [DB] [OUTPUT]
+if [[ "${1:-}" == louder ]]; then
+    shift; need ffmpeg
+    IN="${1:-}"; [[ -n "$IN" ]] || read -r -p "Video file: " IN
+    [[ -f "$IN" ]] || die "file not found: $IN"
+    GAIN="${2:-}"; [[ -n "$GAIN" ]] || read -r -p "Gain in dB (e.g. 6): " GAIN
+    check_gain "$GAIN"
+    OUT="${3:-${IN%.*}_louder.${IN##*.}}"
+    [[ "$OUT" != "$IN" ]] || die "the output must be a different file"
+    OUT=$(unique "$OUT")
+    printf "Applying %s dB of gain. Big gains can distort.\n" "$GAIN"
+    make_louder "$IN" "$OUT" "$GAIN"
+    printf "Saved to: %s\n" "$OUT"; exit 0
+fi
+
+# trim START END [OUTPUT] [URL_OR_FILE] [--louder DB]
+GAIN=""; ARGS=()
+while (( $# )); do
+    case "$1" in
+        --louder) [[ $# -ge 2 ]] || die "--louder needs a number of decibels"; GAIN="$2"; shift 2 ;;
+        --louder=*) GAIN="${1#*=}"; shift ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+(( ${#ARGS[@]} >= 2 && ${#ARGS[@]} <= 4 )) || usage 2
+[[ -z "$GAIN" ]] || check_gain "$GAIN"
+need ffmpeg
+
+START="${ARGS[0]}"; END="${ARGS[1]}"
+OUTPUT="${ARGS[2]:-$(default_dir)/clip.mp4}"
+INPUT="${ARGS[3]:-$(clipboard)}"
+mkdir -p "$(dirname "$OUTPUT")"
+OUTPUT=$(unique "$OUTPUT")
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+CUT="$OUTPUT"; [[ -z "$GAIN" ]] || CUT="$TMP/cut.mp4"
+
+if [[ "$INPUT" =~ ^https?://[^[:space:]]+$ ]]; then
+    need yt-dlp
+    printf "Cutting %s–%s from %s\n" "$START" "$END" "$INPUT"
+    grab() {   # grab FORMAT: download just the section
+        yt-dlp --no-playlist --quiet --progress --no-warnings -f "$1" \
+            --download-sections "*${START}-${END}" --force-keyframes-at-cuts \
+            --merge-output-format mp4 -o "$CUT" "$INPUT"
+    }
+    # sites (YouTube especially) sometimes hide formats; try a looser choice before giving up
+    if ! grab "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b" 2>/dev/null && ! grab "bv*+ba/b"; then
+        command -v mpv >/dev/null || die "yt-dlp couldn't cut that link (try: yt-dlp -U)"
+        printf "yt-dlp couldn't cut it; trying mpv…\n" >&2
+        mpv --start="$START" --end="$END" --o="$CUT" --of=mp4 --ovc=libx264 --oac=aac "$INPUT"
+    fi
+elif [[ -f "$INPUT" ]]; then
+    ffmpeg -hide_banner -loglevel error -stats -ss "$START" -to "$END" -i "$INPUT" \
+        -c:v libx264 -preset veryfast -crf 20 -c:a aac -movflags +faststart "$CUT"
+else
+    die "give a link or a file, or copy a video link first"
+fi
+
+if [[ -n "$GAIN" ]]; then
+    printf "Making it %s dB louder…\n" "$GAIN"
+    make_louder "$CUT" "$OUTPUT" "$GAIN"
+fi
+
+printf "Saved to: %s\n" "$OUTPUT"
+send_to_immich "$OUTPUT"
